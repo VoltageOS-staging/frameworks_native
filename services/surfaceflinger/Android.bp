@@ -176,6 +176,7 @@ cc_defaults {
         "android.hardware.graphics.composer@2.4-command-buffer",
         "frameworks-native-trace-packet-pbzero-cc-protos",
         "frameworks-native-tracing-winscope-pbzero-cc-protos",
+        "display_intf_headers",
     ],
     export_static_lib_headers: [
         "libcompositionengine",
