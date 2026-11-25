@@ -18,6 +18,7 @@
 #include "BlurFilter.h"
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
+#include <SkColorSpace.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
 #include <SkRuntimeEffect.h>
@@ -25,9 +26,14 @@
 #include <SkString.h>
 #include <SkSurface.h>
 #include <SkTileMode.h>
+#include <android-base/properties.h>
 #include <common/ThreadStateCrashLogger.h>
 #include <common/trace.h>
 #include <log/log.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <string>
 
 #include "RuntimeEffectManager.h"
 
@@ -39,11 +45,48 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
     uniform shader blurredInput;
     uniform shader originalInput;
     uniform float mixFactor;
+    uniform float in_saturation;
+    uniform float in_grain;
+    uniform float in_linear;
+
+    half3 applyVibrancy(half3 c, float2 coord) {
+        half3 p = max(c, half3(0.0));
+        if (in_linear > 0.5) {
+            p = sqrt(p);
+        }
+        half luma = dot(p, half3(0.2126, 0.7152, 0.0722));
+        p = mix(half3(luma), p, half3(half(in_saturation)));
+        float ign = fract(52.9829189 * fract(dot(coord, float2(0.06711056, 0.00583715))));
+        p = max(p + half3(half((ign - 0.5) * in_grain)), half3(0.0));
+        if (in_linear > 0.5) {
+            p = p * p;
+        }
+        return p;
+    }
 
     half4 main(float2 xy) {
-        return half4(mix(originalInput.eval(xy), blurredInput.eval(xy), mixFactor)).rgb1;
+        half4 c = blurredInput.eval(xy);
+        if (mixFactor < 1.0) {
+            c = mix(originalInput.eval(xy), c, half(mixFactor));
+        }
+        return half4(applyVibrancy(c.rgb, xy), 1.0);
     }
 )");
+
+float BlurFilter::getDebugFloatProperty(const char* key, float defaultValue) {
+    const std::string value = android::base::GetProperty(key, "");
+    if (value.empty()) {
+        return defaultValue;
+    }
+    char* end = nullptr;
+    const float parsed = std::strtof(value.c_str(), &end);
+    return end != value.c_str() ? parsed : defaultValue;
+}
+
+static bool isLinearColorSpace(const SkImage& image) {
+    const sk_sp<SkColorSpace> colorSpace = image.refColorSpace();
+    return colorSpace != nullptr && colorSpace->gammaIsLinear();
+}
 
 static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRect,
                                    const float scale, const float zoomScale) {
@@ -69,8 +112,25 @@ static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRec
     return matrix;
 }
 
-BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCrossFadeRadius)
-      : mMaxCrossFadeRadius(maxCrossFadeRadius),
+BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCrossFadeRadius,
+                       const float inputScale)
+      : mMaxCrossFadeRadius(
+                std::clamp(getDebugFloatProperty(
+                                   "persist.debug.renderengine.blur_max_crossfade_radius",
+                                   android::base::GetBoolProperty(
+                                           "persist.debug.renderengine.blur_low_end", false)
+                                           ? 0.0f
+                                           : std::min(maxCrossFadeRadius, 4.0f)),
+                           0.0f, maxCrossFadeRadius)),
+        mVibrancySaturation(std::clamp(getDebugFloatProperty(
+                                                "persist.debug.renderengine.blur_saturation",
+                                                1.30f),
+                                        0.0f, 3.0f)),
+        mVibrancyGrain(std::clamp(getDebugFloatProperty("persist.debug.renderengine.blur_grain",
+                                                        0.022f),
+                                  0.0f, 0.1f)),
+        mInputScale(inputScale),
+        mInverseInputScale(1.0f / inputScale),
         mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]) {}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
@@ -87,35 +147,46 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     SkPaint paint;
     paint.setAlphaf(blurAlpha);
 
-    auto blurMatrix = getShaderTransform(canvas, blurRect, kInverseInputScale, zoomScale);
+    auto blurMatrix = getShaderTransform(canvas, blurRect, mInverseInputScale, zoomScale);
 
     SkSamplingOptions linearSampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
-    const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
+    const auto blurShader = blurredImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                                      linearSampling, &blurMatrix);
 
-    if (blurRadius < mMaxCrossFadeRadius) {
-        LOG_THREAD_STATE_AND_CRASH_IF(!input);
+    const float vibrancyRamp = std::min(1.0f, static_cast<float>(blurRadius) / kVibrancyRampRadius);
+    const float saturation = 1.0f + (mVibrancySaturation - 1.0f) * vibrancyRamp;
+    const float grain = mVibrancyGrain * vibrancyRamp;
 
-        // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
-        // case you might expect the matrix to simply be the canvas matrix.
-        SkMatrix inputMatrix;
-        if (!canvas->getTotalMatrix().invert(&inputMatrix)) {
-            ALOGE("matrix was unable to be inverted");
-        }
-        if (zoomScale != 1.0f) {
-            inputMatrix.preTranslate(
-                    blurRect.width() * (1 - zoomScale) / 2.0f,
-                    blurRect.height() * (1 - zoomScale) / 2.0f);
-            inputMatrix.preScale(zoomScale, zoomScale);
-        }
-
+    if (blurRadius < mMaxCrossFadeRadius || saturation != 1.0f || grain != 0.0f) {
         SkRuntimeShaderBuilder blurBuilder(mMixEffect);
         blurBuilder.child("blurredInput") = blurShader;
-        blurBuilder.child("originalInput") =
-                input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror, linearSampling,
-                                  inputMatrix);
 
-        blurBuilder.uniform("mixFactor") = blurRadius / mMaxCrossFadeRadius;
+        if (blurRadius < mMaxCrossFadeRadius) {
+            LOG_THREAD_STATE_AND_CRASH_IF(!input);
+
+            SkMatrix inputMatrix;
+            if (!canvas->getTotalMatrix().invert(&inputMatrix)) {
+                ALOGE("matrix was unable to be inverted");
+            }
+            if (zoomScale != 1.0f) {
+                inputMatrix.preTranslate(
+                        blurRect.width() * (1 - zoomScale) / 2.0f,
+                        blurRect.height() * (1 - zoomScale) / 2.0f);
+                inputMatrix.preScale(zoomScale, zoomScale);
+            }
+
+            blurBuilder.child("originalInput") =
+                    input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linearSampling,
+                                      inputMatrix);
+            blurBuilder.uniform("mixFactor") = blurRadius / mMaxCrossFadeRadius;
+        } else {
+            blurBuilder.child("originalInput") = blurShader;
+            blurBuilder.uniform("mixFactor") = 1.0f;
+        }
+
+        blurBuilder.uniform("in_saturation") = saturation;
+        blurBuilder.uniform("in_grain") = grain;
+        blurBuilder.uniform("in_linear") = isLinearColorSpace(*blurredImage) ? 1.0f : 0.0f;
 
         paint.setShader(blurBuilder.makeShader());
     } else {

@@ -248,6 +248,16 @@ private:
     sp<Fence> mLastDrawFence;
     BlurFilter* mBlurFilter = nullptr;
 
+    struct BlurCache {
+        uint64_t key = 0;
+        uint64_t generation = 0;
+        uint32_t radius = 0;
+        sk_sp<SkImage> image;
+    };
+    BlurCache mBlurCache;
+    uint64_t mBlurGeneration = 0;
+    bool mBlurCacheEnabled = false;
+
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;
 

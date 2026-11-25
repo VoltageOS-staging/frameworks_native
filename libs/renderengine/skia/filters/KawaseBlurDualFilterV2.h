@@ -22,6 +22,10 @@
 #include <SkSurface.h>
 #include "BlurFilter.h"
 
+#include <android-base/properties.h>
+
+#include <algorithm>
+
 #include "../AutoBackendTexture.h"
 #include "RuntimeEffectManager.h"
 #include "ui/Size.h"
@@ -42,9 +46,7 @@ using android::hardware::graphics::common::V1_2::BufferUsage;
 class KawaseBlurDualFilterV2 : public BlurFilter {
 public:
     static constexpr int kMaxSurfaces = 4;
-    static constexpr float kInverseInputScale = 1.0f / kInputScale;
-    static constexpr float kScales[kMaxSurfaces] = {1 * kInverseInputScale, 2 * kInverseInputScale,
-                                                    4 * kInverseInputScale, 8 * kInverseInputScale};
+    static constexpr float kDefaultMaxCrossFadeRadius = 10.0f;
 
     explicit KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager);
     virtual ~KawaseBlurDualFilterV2() {}
@@ -70,6 +72,9 @@ private:
     sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
+    int mMaxPasses;
+    int mDownSampleTaps;
+    float mScales[kMaxSurfaces];
 
     AutoBackendTexture::CleanupManager mTextureCleanupMgr GUARDED_BY(mRenderingMutex);
     // Mutex guarding rendering operations, so that internal state related to

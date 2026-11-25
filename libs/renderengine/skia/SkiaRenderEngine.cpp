@@ -51,6 +51,7 @@
 #include <SkString.h>
 #include <SkSurface.h>
 #include <SkTileMode.h>
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
 #include <common/FlagManager.h>
@@ -269,6 +270,81 @@ static inline SkColor getSkColor(const android::vec4& color) {
     return SkColorSetARGB(color.a * 255, color.r * 255, color.g * 255, color.b * 255);
 }
 
+static constexpr uint64_t kBlurKeySeed = 0xcbf29ce484222325ull;
+static constexpr uint64_t kBlurKeyPrime = 0x100000001b3ull;
+
+static void hashBlurKey(uint64_t* hash, const void* data, size_t size) {
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; i++) {
+        *hash = (*hash ^ bytes[i]) * kBlurKeyPrime;
+    }
+}
+
+template <typename T>
+static void hashBlurKey(uint64_t* hash, const T& value) {
+    hashBlurKey(hash, &value, sizeof(T));
+}
+
+static uint64_t getBlurInputKey(const std::vector<LayerSettings>& layers, size_t endIndex,
+                                const DisplaySettings& display, const SkRect& blurRect,
+                                uint32_t blurRadius, float blurScale) {
+    uint64_t hash = kBlurKeySeed;
+    hashBlurKey(&hash, display.outputDataspace);
+    hashBlurKey(&hash, display.physicalDisplay);
+    hashBlurKey(&hash, display.clip);
+    hashBlurKey(&hash, display.colorTransform);
+    hashBlurKey(&hash, display.currentLuminanceNits);
+    hashBlurKey(&hash, display.targetLuminanceNits);
+    hashBlurKey(&hash, display.targetHdrSdrRatio);
+    hashBlurKey(&hash, blurRadius);
+    hashBlurKey(&hash, blurScale);
+    hashBlurKey(&hash, blurRect);
+
+    for (size_t i = 0; i < endIndex && i < layers.size(); i++) {
+        const LayerSettings& layer = layers[i];
+        if (layer.backgroundBlurRadius > 0 || !layer.blurRegions.empty() ||
+            layer.postProcessEffect || layer.luts || layer.stretchEffect.hasEffect() ||
+            layer.edgeExtensionEffect.hasEffect()) {
+            return 0;
+        }
+        if (layer.source.buffer.buffer) {
+            if (layer.source.buffer.frameNumber == 0) {
+                return 0;
+            }
+            hashBlurKey(&hash, layer.source.buffer.buffer.get());
+            const sp<GraphicBuffer>& graphicBuffer = layer.source.buffer.buffer->getBuffer();
+            hashBlurKey(&hash, graphicBuffer ? graphicBuffer->getId() : 0);
+            hashBlurKey(&hash, layer.source.buffer.bufferId);
+            hashBlurKey(&hash, layer.source.buffer.frameNumber);
+            hashBlurKey(&hash, layer.source.buffer.textureTransform);
+            hashBlurKey(&hash, layer.source.buffer.isOpaque);
+            hashBlurKey(&hash, layer.source.buffer.usePremultipliedAlpha);
+            hashBlurKey(&hash, layer.source.buffer.useTextureFiltering);
+        } else {
+            hashBlurKey(&hash, layer.source.solidColor);
+        }
+        hashBlurKey(&hash, layer.shadow.boundaries);
+        hashBlurKey(&hash, layer.shadow.ambientColor);
+        hashBlurKey(&hash, layer.shadow.spotColor);
+        hashBlurKey(&hash, layer.shadow.lightPos);
+        hashBlurKey(&hash, layer.shadow.lightRadius);
+        hashBlurKey(&hash, layer.shadow.length);
+        hashBlurKey(&hash, layer.shadow.casterIsTranslucent);
+        hashBlurKey(&hash, layer.geometry.boundaries);
+        hashBlurKey(&hash, layer.geometry.originalBounds);
+        hashBlurKey(&hash, layer.geometry.positionTransform);
+        hashBlurKey(&hash, layer.geometry.roundedCornersCrop);
+        hashBlurKey(&hash, layer.alpha);
+        hashBlurKey(&hash, layer.sourceDataspace);
+        hashBlurKey(&hash, layer.colorTransform);
+        hashBlurKey(&hash, layer.disableBlending);
+        hashBlurKey(&hash, layer.skipContentDraw);
+        hashBlurKey(&hash, layer.whitePointNits);
+    }
+
+    return hash;
+}
+
 static inline SkM44 getSkM44(const android::mat4& matrix) {
     return SkM44(matrix[0][0], matrix[1][0], matrix[2][0], matrix[3][0],
                  matrix[0][1], matrix[1][1], matrix[2][1], matrix[3][1],
@@ -357,6 +433,9 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
     }
 
     mCapture = std::make_unique<SkiaCapture>();
+
+    mBlurCacheEnabled = mBlurFilter != nullptr &&
+            android::base::GetBoolProperty("persist.debug.renderengine.blur_cache", true);
 }
 
 SkiaRenderEngine::~SkiaRenderEngine() { }
@@ -989,7 +1068,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                if (region.blurRadius > 0 && region.alpha > 0 &&
+                    region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                     requiresCompositionLayer = true;
                 }
             }
@@ -999,6 +1079,10 @@ void SkiaRenderEngine::drawLayersInternal(
                 blurCompositionLayer = &layer;
                 break;
             }
+        }
+        if (!hasBlur) {
+            mBlurCache.key = 0;
+            mBlurCache.image.reset();
         }
         if (FlagManager::getInstance().window_blur_kawase2_preallocate_buffers() && hasBlur &&
             !display.physicalDisplay.isEmpty() &&
@@ -1123,7 +1207,8 @@ void SkiaRenderEngine::drawLayersInternal(
                         requiresCrossFadeWithBlurInput = true;
                     }
                     for (auto region : layer.blurRegions) {
-                        if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                        if (region.blurRadius > 0 && region.alpha > 0 &&
+                            region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                             requiresCrossFadeWithBlurInput = true;
                         }
                     }
@@ -1143,10 +1228,32 @@ void SkiaRenderEngine::drawLayersInternal(
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    temporaryBlurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display,
-                                                                layer.backgroundBlurRadius,
-                                                                blurInput, blurRect);
+                    const uint64_t blurKey =
+                            mBlurCacheEnabled && !isProtected()
+                                    ? getBlurInputKey(layers, static_cast<size_t>(&layer -
+                                                                                  layers.data()),
+                                                      display, blurRect,
+                                                      layer.backgroundBlurRadius,
+                                                      layer.backgroundBlurScale)
+                                    : 0;
+                    if (blurKey != 0 && blurKey == mBlurCache.key &&
+                        mBlurCache.generation == mBlurGeneration &&
+                        mBlurCache.radius == layer.backgroundBlurRadius && mBlurCache.image) {
+                        temporaryBlurredImage = mBlurCache.image;
+                    } else {
+                        mBlurGeneration++;
+                        temporaryBlurredImage = mBlurFilter->generateTemporaryImage(
+                                context, display, layer.backgroundBlurRadius, blurInput, blurRect);
+                        if (blurKey != 0) {
+                            mBlurCache.key = blurKey;
+                            mBlurCache.generation = mBlurGeneration;
+                            mBlurCache.radius = layer.backgroundBlurRadius;
+                            mBlurCache.image = temporaryBlurredImage;
+                        } else {
+                            mBlurCache.key = 0;
+                            mBlurCache.image.reset();
+                        }
+                    }
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
@@ -1164,7 +1271,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
                     for (const BlurRegion& region : layer.blurRegions) {
-                        if (region.blurRadius > 0) {
+                        if (region.blurRadius > 0 && region.alpha > 0) {
                             const auto& [entry, _] = regionsPerRadius.try_emplace(region.blurRadius,
                                                                                   BlurRegionList());
                             entry->second.push_back(region);
@@ -1196,6 +1303,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     for (const auto& [radius, regions] : regionsPerRadius) {
                         {
                             SFTRACE_NAME("BlurRegion");
+                            mBlurGeneration++;
                             temporaryBlurredImage =
                                     mBlurFilter->generateTemporaryImage(context, display, radius,
                                                                         blurInput, blurRect);

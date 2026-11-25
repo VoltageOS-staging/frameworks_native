@@ -84,6 +84,9 @@ struct Buffer {
     bool isOpaque = false;
 
     float maxLuminanceNits = 0.0;
+
+    uint64_t bufferId = 0;
+    uint64_t frameNumber = 0;
 };
 
 // Metadata describing the layer geometry.
