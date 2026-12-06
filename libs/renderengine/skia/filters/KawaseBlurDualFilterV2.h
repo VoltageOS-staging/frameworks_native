@@ -44,10 +44,7 @@ using android::hardware::graphics::common::V1_2::BufferUsage;
 class KawaseBlurDualFilterV2 : public BlurFilter {
 public:
     static constexpr int kMaxDownscaleSurfaces = 4;
-    static constexpr float kInverseInputScale = 1.0f / kInputScale;
-    static constexpr float kScales[kMaxSurfaces] = {1 * kInverseInputScale, 2 * kInverseInputScale,
-                                                    4 * kInverseInputScale, 8 * kInverseInputScale,
-                                                    1 * kInverseInputScale, 1 * kInverseInputScale};
+    static constexpr float kDefaultMaxCrossFadeRadius = 10.0f;
 
     explicit KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager, const SkiaCapture& capture,
                                     AutoBackendTexture::CleanupManager& cleanupMgr);
@@ -64,7 +61,9 @@ public:
         float depth;
         float step;
     };
-    static FilterParams calculateFilterParams(uint32_t blurRadius);
+    static FilterParams calculateFilterParams(uint32_t blurRadius,
+                                              int maxPasses = kMaxDownscaleSurfaces - 1,
+                                              float inputScale = kInputScale);
 
     // Execute blur, saving it to a texture
     sk_sp<SkImage> generateTemporaryImage(SkiaGpuContext* context, const DisplaySettings& display,
@@ -91,6 +90,9 @@ private:
     sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
+    int mMaxPasses;
+    int mDownSampleTaps;
+    float mScales[kMaxSurfaces];
 
     AutoBackendTexture::CleanupManager& mTextureCleanupMgr;
     const SkiaCapture& mCapture;

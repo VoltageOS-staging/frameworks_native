@@ -21,6 +21,7 @@
 #include <SkAlphaType.h>
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
+#include <SkColorSpace.h>
 #include <SkColorType.h>
 #include <SkData.h>
 #include <SkImage.h>
@@ -42,6 +43,9 @@
 
 #include <android-base/properties.h>
 #include <common/FlagManager.h>
+
+#include <algorithm>
+
 #include "RuntimeEffectManager.h"
 #include "renderengine/RenderEngine.h"
 
@@ -55,6 +59,7 @@ namespace skia {
 
 const SkString kEffectSource_KawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect(R"(
     uniform shader child;
+    uniform float in_taps;
 
     const float2 STEP_0 = float2( 0.25, 0.25);
     const float2 STEP_1 = float2( 0.25, -0.25);
@@ -62,9 +67,16 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_QuarterResDownSampleBlurEffe
     const float2 STEP_3 = float2(-0.25, 0.25);
 
     half4 main(float2 xy) {
-        half3 c = child.eval(xy + STEP_0).rgb;
+        if (in_taps < 1.5) {
+            return half4(child.eval(xy).rgb, 1.0);
+        }
+
+        half3 c = child.eval(xy + STEP_0).rgb + child.eval(xy + STEP_2).rgb;
+        if (in_taps < 3.5) {
+            return half4(c * 0.5, 1.0);
+        }
+
         c += child.eval(xy + STEP_1).rgb;
-        c += child.eval(xy + STEP_2).rgb;
         c += child.eval(xy + STEP_3).rgb;
 
         return half4(c * 0.25, 1.0);
@@ -111,6 +123,10 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
     half4 main(float2 xy) {
         half3 c = child.eval(xy).rgb;
 
+        if (in_blurOffset < 0.125) {
+            return half4(c * in_crossFade, in_crossFade);
+        }
+
         c += child.eval(xy + STEP_0 * in_blurOffset).rgb;
         c += child.eval(xy + STEP_1 * in_blurOffset).rgb;
         c += child.eval(xy + STEP_2 * in_blurOffset).rgb;
@@ -126,7 +142,29 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
 KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager,
                                                const SkiaCapture& capture,
                                                AutoBackendTexture::CleanupManager& cleanupMgr)
-      : BlurFilter(effectManager), mTextureCleanupMgr(cleanupMgr), mCapture(capture) {
+      : BlurFilter(effectManager, kDefaultMaxCrossFadeRadius,
+                   std::clamp(getDebugFloatProperty("persist.debug.renderengine.blur_input_scale",
+                                                    0.25f),
+                              0.125f, 0.25f)),
+        mMaxPasses(static_cast<int>(
+                std::clamp(getDebugFloatProperty("persist.debug.renderengine.blur_max_passes", 3.0f),
+                           0.0f, static_cast<float>(kMaxDownscaleSurfaces - 1)))),
+        mDownSampleTaps(static_cast<int>(
+                std::clamp(getDebugFloatProperty("persist.debug.renderengine.blur_downsample_taps",
+                                                 android::base::GetBoolProperty(
+                                                         "persist.debug.renderengine.blur_low_end",
+                                                         false)
+                                                         ? 1.0f
+                                                         : 2.0f),
+                           1.0f, 4.0f))),
+        mTextureCleanupMgr(cleanupMgr),
+        mCapture(capture) {
+    const float inverseInputScale = 1.0f / getInputScale();
+    for (int i = 0; i < kMaxSurfaces; i++) {
+        mScales[i] = static_cast<float>(i < kMaxDownscaleSurfaces ? (1 << i) : 1) *
+                inverseInputScale;
+    }
+
     mQuarterResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect];
     mHalfResDownSampleBlurEffect =
@@ -181,16 +219,17 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
         } else {
             SkRuntimeShaderBuilder blurBuilder(blurEffect);
             blurBuilder.child("child") = std::move(input);
-            if (blurEffect == mUpSampleBlurEffect) {
-                blurBuilder.uniform("in_crossFade") = alpha;
-                blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
-                blurBuilder.uniform("in_blurOffset") = radius;
-            }
+            blurBuilder.uniform("in_crossFade") = alpha;
+            blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
+            blurBuilder.uniform("in_blurOffset") = radius;
             paint.setShader(blurBuilder.makeShader(nullptr));
         }
     } else {
         SkRuntimeShaderBuilder blurBuilder(blurEffect);
         blurBuilder.child("child") = std::move(input);
+        if (blurEffect == mQuarterResDownSampleBlurEffect) {
+            blurBuilder.uniform("in_taps") = static_cast<float>(mDownSampleTaps);
+        }
         paint.setShader(blurBuilder.makeShader(nullptr));
     }
     paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
@@ -208,11 +247,12 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
 
 // Calculates the parameters for the multi-pass Kawase-like dual filtering blur.
 KawaseBlurDualFilterV2::FilterParams KawaseBlurDualFilterV2::calculateFilterParams(
-        uint32_t blurRadius) {
+        uint32_t blurRadius, const int maxPasses, const float inputScale) {
     const float radius = blurRadius * 0.57735f;
-    const float filterDepth = std::min(kMaxDownscaleSurfaces - 1.0f, radius * kInputScale / 2.5f);
+    const float filterDepth = std::min(kMaxDownscaleSurfaces - 1.0f, radius * inputScale / 2.5f);
     const int filterPasses =
-            std::min(kMaxDownscaleSurfaces - 1, static_cast<int>(ceil(filterDepth)));
+            std::min(std::min(kMaxDownscaleSurfaces - 1, maxPasses),
+                     static_cast<int>(ceil(filterDepth)));
 
     float sumSquaredR = 0;
     float sumSquaredStep = 0;
@@ -221,7 +261,7 @@ KawaseBlurDualFilterV2::FilterParams KawaseBlurDualFilterV2::calculateFilterPara
         sumSquaredR += powf(powf(2.0f, i - 1) * alpha * M_SQRT2, 2.0f);
         sumSquaredStep += powf(powf(2.0f, i) * alpha, 2.0f);
     }
-    float step = sqrt(std::max(0.0f, powf(radius * kInputScale, 2) - sumSquaredR) /
+    float step = sqrt(std::max(0.0f, powf(radius * inputScale, 2) - sumSquaredR) /
                       (sumSquaredStep == 0 ? 1.0f : sumSquaredStep));
 
     return {filterPasses, filterDepth, step};
@@ -233,7 +273,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     LOG_ALWAYS_FATAL_IF(input == nullptr,
                         "%s: generateTemporaryImage called with null input image!", __func__);
 
-    const FilterParams params = calculateFilterParams(blurRadius);
+    const FilterParams params = calculateFilterParams(blurRadius, mMaxPasses, getInputScale());
     const int filterPasses = params.passes;
     const float filterDepth = params.depth;
     const float step = params.step;
@@ -245,13 +285,26 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     SkIRect targetBlurRect;
     blurRect.roundIn(&targetBlurRect);
 
+    SkImageInfo blurInfo = input->imageInfo();
+    const auto transfer =
+            static_cast<int32_t>(display.outputDataspace & ui::Dataspace::TRANSFER_MASK);
+    const auto range = static_cast<int32_t>(display.outputDataspace & ui::Dataspace::RANGE_MASK);
+    const sk_sp<SkColorSpace> inputColorSpace = input->refColorSpace();
+    const bool inputIsLinear = inputColorSpace != nullptr && inputColorSpace->gammaIsLinear();
+    if (!inputIsLinear && range != static_cast<int32_t>(ui::Dataspace::RANGE_EXTENDED) &&
+        transfer != static_cast<int32_t>(ui::Dataspace::TRANSFER_ST2084) &&
+        transfer != static_cast<int32_t>(ui::Dataspace::TRANSFER_HLG) &&
+        transfer != static_cast<int32_t>(ui::Dataspace::TRANSFER_LINEAR)) {
+        blurInfo = blurInfo.makeColorType(kRGBA_8888_SkColorType);
+    }
+
     auto makeSurface = [&](float scale, const char* label) -> sk_sp<SkSurface> {
         const int newW =
                 std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / scale));
         const int newH =
                 std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / scale));
         sk_sp<SkSurface> surface =
-                context->createRenderTarget(input->imageInfo().makeWH(newW, newH), label);
+                context->createRenderTarget(blurInfo.makeWH(newW, newH), label);
         if (!surface) {
             ALOGE("KDV2: Failed to create surface for blurring! (scale=%f, label=%s)", scale,
                   label);
@@ -264,7 +317,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
                 std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / scale));
         const int newH =
                 std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / scale));
-        return input->imageInfo().makeWH(newW, newH);
+        return blurInfo.makeWH(newW, newH);
     };
 
     const bool isProtected =
@@ -318,7 +371,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     if (!usesPreallocatedTextures) {
         for (int i = 0; i < kMaxSurfaces; i++) {
             surfaces[i] = filterPasses >= i
-                    ? makeSurface(kScales[i], "DualKawaseV2_NonPreallocBlurStep")
+                    ? makeSurface(mScales[i], "DualKawaseV2_NonPreallocBlurStep")
                     : nullptr;
             imageInfos[i] = surfaces[i] != nullptr ? surfaces[i]->imageInfo() : SkImageInfo();
         }
@@ -331,7 +384,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
             } else {
                 surfaces[i] = nullptr;
             }
-            imageInfos[i] = makeImageInfo(kScales[i]);
+            imageInfos[i] = makeImageInfo(mScales[i]);
         }
     }
 
@@ -348,7 +401,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         // case one may expect Translate(blurRect.fLeft, blurRect.fTop) * Scale(kInverseInputScale)
         // but instead we must do the inverse.
         SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
-        blurMatrix.postScale(kInputScale, kInputScale);
+        blurMatrix.postScale(getInputScale(), getInputScale());
         const auto sourceShader =
                 input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
@@ -527,8 +580,8 @@ std::vector<std::shared_ptr<AutoBackendTexture::LocalRef>> KawaseBlurDualFilterV
     textures.reserve(kMaxSurfaces);
     size_t totalBytes = 0;
     for (int i = 0; i < kMaxSurfaces; i++) {
-        const int newW = std::max(1, static_cast<int>(static_cast<float>(side) / kScales[i]));
-        const int newH = std::max(1, static_cast<int>(static_cast<float>(side) / kScales[i]));
+        const int newW = std::max(1, static_cast<int>(static_cast<float>(side) / mScales[i]));
+        const int newH = std::max(1, static_cast<int>(static_cast<float>(side) / mScales[i]));
 
         sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(newW, newH, format, 1, usageFlags,
                                                            "KawaseBlurDualFilterV2");

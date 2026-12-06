@@ -37,8 +37,10 @@ public:
     static constexpr float kInputScale = 0.25f;
     // Downsample scale factor used to improve performance
     static constexpr float kInverseInputScale = 1.0f / kInputScale;
+    static constexpr float kVibrancyRampRadius = 16.0f;
 
-    explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 10.0f);
+    explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 10.0f,
+                        float inputScale = kInputScale);
     virtual ~BlurFilter(){}
 
     // Execute blur, saving it to a TEMPORARY texture. WARNING: the returned SkImage is only
@@ -86,6 +88,10 @@ public:
     virtual void firstFrame(LayerSwapChain* /* swapChain */ = nullptr) {}
     virtual bool supportsPipelining() const { return false; }
 
+protected:
+    static float getDebugFloatProperty(const char* key, float defaultValue);
+    float getInputScale() const { return mInputScale; }
+
 private:
     SkPaint setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius, const float zoomScale,
                            const float blurAlpha, const SkRect& blurRect,
@@ -94,6 +100,10 @@ private:
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
     // image, up to this radius.
     const float mMaxCrossFadeRadius;
+    const float mVibrancySaturation;
+    const float mVibrancyGrain;
+    const float mInputScale;
+    const float mInverseInputScale;
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;

@@ -1136,7 +1136,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                if (region.blurRadius > 0 && region.alpha > 0 &&
+                    region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                     requiresCompositionLayer = true;
                 }
             }
@@ -1486,7 +1487,8 @@ void SkiaRenderEngine::drawLayersInternal(
                             requiresCrossFadeWithBlurInput = true;
                         }
                         for (auto region : layer.blurRegions) {
-                            if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                            if (region.blurRadius > 0 && region.alpha > 0 &&
+                                region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                                 requiresCrossFadeWithBlurInput = true;
                             }
                         }
@@ -1620,7 +1622,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
                     ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
                     for (const BlurRegion& region : layer.blurRegions) {
-                        if (region.blurRadius > 0) {
+                        if (region.blurRadius > 0 && region.alpha > 0) {
                             const auto& [entry, _] = regionsPerRadius.try_emplace(region.blurRadius,
                                                                                   BlurRegionList());
                             entry->second.push_back(region);

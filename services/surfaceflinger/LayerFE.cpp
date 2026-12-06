@@ -222,6 +222,8 @@ std::optional<compositionengine::LayerFE::LayerSettings> LayerFE::prepareClientC
 void LayerFE::prepareClearClientComposition(LayerFE::LayerSettings& layerSettings,
                                             bool blackout) const {
     layerSettings.source.buffer.buffer = nullptr;
+    layerSettings.source.buffer.bufferId = 0;
+    layerSettings.source.buffer.frameNumber = 0;
     layerSettings.renderCommandBufferConsumer = nullptr;
     layerSettings.ooprCache = nullptr;
     layerSettings.renderCommandBufferFrameId = 0;
@@ -291,6 +293,8 @@ void LayerFE::prepareBufferStateClientComposition(
     layerSettings.source.buffer.maxLuminanceNits = maxLuminance;
     layerSettings.frameNumber = mSnapshot->frameNumber;
     layerSettings.bufferId = mSnapshot->externalTexture->getId();
+    layerSettings.source.buffer.bufferId = layerSettings.bufferId;
+    layerSettings.source.buffer.frameNumber = layerSettings.frameNumber;
     layerSettings.sequence = mSnapshot->sequence.get();
 
     const bool useFiltering = targetSettings.needsFiltering ||
